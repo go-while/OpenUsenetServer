@@ -10,3 +10,4 @@ docker-compose.override.yml
 /archive/
 .DS_Store
 vendor/
+/reports/
