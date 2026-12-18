@@ -40,7 +40,9 @@ GO-2026-6859 toolchain item is now fixed upstream. Upstream also shipped its v0.
 `internal/store/config_restore.go`). This is merged into `dev-gw`. A code review of that new
 code (confirmed by reading the code) found six data-integrity
 defects, all pre-existing in upstream's code: **O-28**..**O-33** below. The four "fix now" ones
-(O-28..O-31) are being drafted for an upstream report. Of the pre-v0.9.0 findings, only **O-08**
+(O-28..O-31), plus the two lower-priority ones (O-32, O-33), were reported upstream as
+[tgeek77/OpenUsenetServer#11](https://github.com/tgeek77/OpenUsenetServer/issues/11) (2026-12-18).
+Of the pre-v0.9.0 findings, only **O-08**
 and **O-25** remain live (their fork fix branches are unchanged). Line numbers for O-28..O-33
 refer to `main` at `5e9666a`.
 
@@ -104,12 +106,12 @@ answers reader commands with 480).
 | [O-25](#o-25-the-suggested-peer-password-can-be-computed-by-anyone) | Low | The admin portal suggests a peer password derived from the two path hostnames, which anyone can compute | open (decision); upstream `FillPasswords` still auto-fills the computable PairPassword; raised upstream as issue #8; fork `fix/peer-password-random` |
 | [O-26](#o-26-a-new-archive-job-is-encoded-while-it-is-being-updated) | Low | A new archive import or export job is returned and encoded as JSON while its goroutine updates it: a data race (`go test -race`) | fixed upstream (PR #5) |
 | [O-27](#o-27-a-malformed-article-argument-gets-412-not-501) | Low | ARTICLE, HEAD, BODY, STAT, OVER and HDR check the selected group before the argument, so a malformed argument without a group gets 412 instead of 501 | fixed upstream (PR #5) |
-| [O-28](#o-28-a-lost-commit-ack-deletes-the-object-and-loses-the-article) | Medium | With object storage on, `cleanupObj` deletes the uploaded object on any commit error, including a lost ack after a successful commit: the row survives with empty payloads, the object is gone | open (v0.9.0); upstream |
-| [O-29](#o-29-concurrent-duplicates-overwrite-the-stored-object) | Low | Two concurrent same-Message-ID deliveries PUT the same deterministic object key before the history insert arbitrates, so the stored object bytes and the DB metadata (`path_hdr`) can come from different deliveries | open (v0.9.0); upstream |
-| [O-30](#o-30-restoring-a-config-backup-wipes-the-feed-queue) | Medium | `RestoreConfig` does `DELETE FROM peers`; `feed_queue.peer_id` is `ON DELETE CASCADE`, so an ordinary config restore silently deletes all pending outbound deliveries (memory backend sets `feedQ = nil`) | open (v0.9.0); upstream |
-| [O-31](#o-31-disabling-object-storage-strands-stored-articles) | Medium | Clearing endpoint/bucket (as the admin UI advises) detaches the object client while articles keep their `object_key`; every later read of those articles fails | open (v0.9.0); upstream |
-| [O-32](#o-32-retention-orphans-objects-when-a-delete-fails) | Low | Retention/purge delete the DB rows first, then best-effort delete objects; a failed S3 delete is logged and the key discarded, so the object is orphaned with no row to rediscover it | open (v0.9.0); upstream |
-| [O-33](#o-33-reader-read-state-is-carried-across-servers) | Low | Standalone reader read markers are keyed by group name only and are increase-only; switching upstream servers carries stale high markers over, so the new server's lower-numbered articles all show as read | open (v0.9.0); upstream |
+| [O-28](#o-28-a-lost-commit-ack-deletes-the-object-and-loses-the-article) | Medium | With object storage on, `cleanupObj` deletes the uploaded object on any commit error, including a lost ack after a successful commit: the row survives with empty payloads, the object is gone | open (v0.9.0); upstream #11 |
+| [O-29](#o-29-concurrent-duplicates-overwrite-the-stored-object) | Low | Two concurrent same-Message-ID deliveries PUT the same deterministic object key before the history insert arbitrates, so the stored object bytes and the DB metadata (`path_hdr`) can come from different deliveries | open (v0.9.0); upstream #11 |
+| [O-30](#o-30-restoring-a-config-backup-wipes-the-feed-queue) | Medium | `RestoreConfig` does `DELETE FROM peers`; `feed_queue.peer_id` is `ON DELETE CASCADE`, so an ordinary config restore silently deletes all pending outbound deliveries (memory backend sets `feedQ = nil`) | open (v0.9.0); upstream #11 |
+| [O-31](#o-31-disabling-object-storage-strands-stored-articles) | Medium | Clearing endpoint/bucket (as the admin UI advises) detaches the object client while articles keep their `object_key`; every later read of those articles fails | open (v0.9.0); upstream #11 |
+| [O-32](#o-32-retention-orphans-objects-when-a-delete-fails) | Low | Retention/purge delete the DB rows first, then best-effort delete objects; a failed S3 delete is logged and the key discarded, so the object is orphaned with no row to rediscover it | open (v0.9.0); upstream #11 |
+| [O-33](#o-33-reader-read-state-is-carried-across-servers) | Low | Standalone reader read markers are keyed by group name only and are increase-only; switching upstream servers carries stale high markers over, so the new server's lower-numbered articles all show as read | open (v0.9.0); upstream #11 |
 
 ## Details
 
