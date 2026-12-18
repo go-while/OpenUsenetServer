@@ -11,7 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"openusenet/internal/article"
 	"openusenet/internal/mail"
+	"openusenet/internal/objstore"
 	wmat "openusenet/internal/wildmat"
 )
 
@@ -50,6 +52,8 @@ type Memory struct {
 	modRules  []ModeratorRule
 	mailSaved bool
 	mailSet   mail.Settings
+	objSaved  bool
+	objSet    objstore.Settings
 
 	statGroupDay   map[string]map[string]statGB // day -> group -> counts
 	statGroupTotal map[string]statGB            // group -> counts
@@ -565,6 +569,9 @@ func (m *Memory) Post(_ context.Context, headers, body, msgid, subject, from, da
 	} else {
 		art.Xref = strings.Join(xrefParts, " ")
 	}
+	if servedHdr := article.WithXref(headers, art.Xref); len(servedHdr) != len(headers) {
+		art.Bytes += len(servedHdr) - len(headers)
+	}
 	m.arts[msgid] = art
 	m.history[msgid] = time.Now()
 	return &PostResult{MessageID: msgid, Xref: art.Xref, Numbers: nums}, nil
@@ -761,6 +768,27 @@ func (m *Memory) SaveMailSettings(_ context.Context, s mail.Settings) error {
 	defer m.mu.Unlock()
 	m.mailSet = s
 	m.mailSaved = true
+	return nil
+}
+
+func (m *Memory) GetObjectStorageSettings(_ context.Context) (objstore.Settings, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.objSaved {
+		return objstore.Settings{}, false, nil
+	}
+	return m.objSet, true, nil
+}
+
+func (m *Memory) SaveObjectStorageSettings(_ context.Context, s objstore.Settings) error {
+	s = s.Normalize()
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objSet = s
+	m.objSaved = true
 	return nil
 }
 
@@ -1410,6 +1438,20 @@ func rankPathAllMem(days map[string]map[string]int64, limit int) []SiteCount {
 		}
 	}
 	return rankPathMem(sum, limit)
+}
+
+func (m *Memory) StorageStats(_ context.Context) (StorageStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var totalBytes int64
+	for _, a := range m.arts {
+		totalBytes += int64(len(a.Headers) + len(a.Body))
+	}
+	return StorageStats{
+		Mode:             "memory",
+		PostgresArticles: int64(len(m.arts)),
+		PostgresBytes:    totalBytes,
+	}, nil
 }
 
 var (

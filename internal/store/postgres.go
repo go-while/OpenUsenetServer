@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"openusenet/internal/article"
+	"openusenet/internal/objstore"
 	wmat "openusenet/internal/wildmat"
 )
 
@@ -34,8 +38,9 @@ CREATE TABLE IF NOT EXISTS articles (
     references_hdr TEXT NOT NULL DEFAULT '',
     bytes INT NOT NULL,
     lines INT NOT NULL,
-    headers TEXT NOT NULL,
-    body TEXT NOT NULL,
+    headers BYTEA NOT NULL,
+    body BYTEA NOT NULL,
+    body_text TEXT NOT NULL DEFAULT '',
     stored_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     xref TEXT NOT NULL DEFAULT ''
 );
@@ -99,7 +104,21 @@ CREATE TABLE IF NOT EXISTS read_state (
 `
 
 type Postgres struct {
-	pool *pgxpool.Pool
+	pool           *pgxpool.Pool
+	blobMu         sync.RWMutex
+	blobs          objstore.BlobStore
+	blobPrefix     string
+	indexBodyBytes int
+	blobLog        *log.Logger
+
+	blobSyncMu    sync.Mutex
+	blobSync      bool
+	blobFallback  objstore.Settings
+	blobHasRow    bool
+	blobUpdatedAt time.Time
+	blobLoadedSet objstore.Settings
+	blobLoaded    bool
+	blobSyncedAt  time.Time
 }
 
 func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
@@ -128,6 +147,10 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 		pool.Close()
 		return nil, err
 	}
+	if err := p.migrateArticleBytea(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if err := p.migrateSearch(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -149,6 +172,10 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 		return nil, err
 	}
 	if err := p.migrateModerators(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	if err := p.migrateObjectStorage(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -438,16 +465,61 @@ func (p *Postgres) ArticleNumbers(ctx context.Context, group string, lo, hi int6
 	return out, rows.Err()
 }
 
+func (p *Postgres) migrateArticleBytea(ctx context.Context) error {
+	if _, err := p.pool.Exec(ctx, `ALTER TABLE articles ADD COLUMN IF NOT EXISTS body_text TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("body_text column: %w", err)
+	}
+	var dataType string
+	err := p.pool.QueryRow(ctx, `
+		SELECT data_type FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'articles' AND column_name = 'body'`).Scan(&dataType)
+	if err != nil {
+		return fmt.Errorf("check articles.body type: %w", err)
+	}
+	if dataType == "bytea" {
+		return nil
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE articles SET body_text = body WHERE body_text = '' AND body <> ''`); err != nil {
+		return fmt.Errorf("backfill body_text: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE articles DROP COLUMN IF EXISTS search_tsv`); err != nil {
+		return fmt.Errorf("drop old search_tsv: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		ALTER TABLE articles
+		ALTER COLUMN headers TYPE BYTEA USING convert_to(headers, 'UTF8'),
+		ALTER COLUMN body TYPE BYTEA USING convert_to(body, 'UTF8')`); err != nil {
+		return fmt.Errorf("alter articles to bytea: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+// pgText sanitizes a string for PostgreSQL TEXT columns (valid UTF-8, no NUL bytes).
+func pgText(s string) string {
+	s = article.SanitizeUTF8(s)
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	return s
+}
+
 func (p *Postgres) GetByNumber(ctx context.Context, group string, num int64) (*StoredArticle, error) {
 	a := &StoredArticle{}
+	var hdr, body []byte
+	var objKey string
 	err := p.pool.QueryRow(ctx, `
-		SELECT o.article_num, a.message_id, a.headers, a.body, a.bytes, a.lines, a.stored_at, a.xref,
+		SELECT o.article_num, a.message_id, a.headers, a.body, a.object_key, a.bytes, a.lines, a.stored_at, a.xref,
 		       a.subject, a.from_hdr, a.date_hdr, a.references_hdr
 		FROM overview o
 		JOIN newsgroups g ON g.id=o.group_id
 		JOIN articles a ON a.id=o.article_id
 		WHERE g.name=$1 AND o.article_num=$2`, group, num).
-		Scan(&a.Num, &a.MessageID, &a.Headers, &a.Body, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
+		Scan(&a.Num, &a.MessageID, &hdr, &body, &objKey, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
 			&a.Subject, &a.From, &a.Date, &a.Refs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -455,21 +527,29 @@ func (p *Postgres) GetByNumber(ctx context.Context, group string, num int64) (*S
 	if err != nil {
 		return nil, err
 	}
+	if err := p.hydrateArticle(ctx, a, hdr, body, objKey); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
 func (p *Postgres) GetByMsgID(ctx context.Context, msgid string) (*StoredArticle, error) {
 	a := &StoredArticle{Num: 0}
+	var hdr, body []byte
+	var objKey string
 	err := p.pool.QueryRow(ctx, `
-		SELECT 0, a.message_id, a.headers, a.body, a.bytes, a.lines, a.stored_at, a.xref,
+		SELECT 0, a.message_id, a.headers, a.body, a.object_key, a.bytes, a.lines, a.stored_at, a.xref,
 		       a.subject, a.from_hdr, a.date_hdr, a.references_hdr
 		FROM articles a WHERE a.message_id=$1`, msgid).
-		Scan(&a.Num, &a.MessageID, &a.Headers, &a.Body, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
+		Scan(&a.Num, &a.MessageID, &hdr, &body, &objKey, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
 			&a.Subject, &a.From, &a.Date, &a.Refs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := p.hydrateArticle(ctx, a, hdr, body, objKey); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -629,8 +709,55 @@ func (p *Postgres) HasMessageID(ctx context.Context, msgid string) (bool, error)
 }
 
 func (p *Postgres) Post(ctx context.Context, headers, body, msgid, subject, from, date, refs, xrefHost string, bytes, lines int, groups []string, isBinary bool) (*PostResult, error) {
+	blobs, blobPrefix, _ := p.getObjectStore()
+	var objKey string
+	hdrBytes := []byte(headers)
+	bodyBytes := []byte(body)
+	bodyText := p.indexedBodyText(body, isBinary)
+	pathHdr := pgText(pathFromHeaders(headers))
+
+	// Upload payload to object storage before opening the Postgres transaction
+	// so destination-group FOR UPDATE row locks and DB pool connections are
+	// never held across a network S3 PUT.
+	if blobs != nil {
+		if has, err := p.HasMessageID(ctx, msgid); err != nil {
+			return nil, err
+		} else if has {
+			return nil, ErrDuplicate
+		}
+		var hasGroup int
+		err := p.pool.QueryRow(ctx, `SELECT 1 FROM newsgroups WHERE name = ANY($1) AND status <> 'n' LIMIT 1`, groups).Scan(&hasGroup)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNoGroup
+		}
+		if err != nil {
+			return nil, err
+		}
+		objKey = objstore.KeyForMessageID(blobPrefix, msgid, time.Now().UTC())
+		if err := blobs.Put(ctx, objKey, objstore.EncodeArticle(headers, body), "message/news"); err != nil {
+			return nil, fmt.Errorf("store article object: %w", err)
+		}
+		hdrBytes = []byte{}
+		bodyBytes = []byte{}
+	}
+
+	cleanupObj := func() {
+		if blobs == nil || objKey == "" {
+			return
+		}
+		if derr := blobs.Delete(ctx, objKey); derr != nil && !errors.Is(derr, objstore.ErrNotFound) {
+			p.blobMu.RLock()
+			lg := p.blobLog
+			p.blobMu.RUnlock()
+			if lg != nil {
+				lg.Printf("object cleanup %s: %v", objKey, derr)
+			}
+		}
+	}
+
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
+		cleanupObj()
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -639,9 +766,12 @@ func (p *Postgres) Post(ctx context.Context, headers, body, msgid, subject, from
 	// instead of a unique-violation 403 on the articles insert.
 	tag, err := tx.Exec(ctx, `INSERT INTO history (message_id) VALUES ($1) ON CONFLICT DO NOTHING`, msgid)
 	if err != nil {
+		cleanupObj()
 		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
+		// Another writer won the race for this Message-ID (and the same
+		// deterministic object key). Do not delete the winner's object.
 		return nil, ErrDuplicate
 	}
 
@@ -659,6 +789,7 @@ func (p *Postgres) Post(ctx context.Context, headers, body, msgid, subject, from
 			continue
 		}
 		if err != nil {
+			cleanupObj()
 			return nil, err
 		}
 		if status == "n" {
@@ -666,11 +797,13 @@ func (p *Postgres) Post(ctx context.Context, headers, body, msgid, subject, from
 		}
 		high++
 		if _, err := tx.Exec(ctx, `UPDATE newsgroups SET high=$1, low=CASE WHEN low=0 THEN $1 ELSE low END, count=count+1 WHERE id=$2`, high, id); err != nil {
+			cleanupObj()
 			return nil, err
 		}
 		used = append(used, ginfo{id: id, num: high, name: name})
 	}
 	if len(used) == 0 {
+		cleanupObj()
 		return nil, ErrNoGroup
 	}
 
@@ -681,24 +814,30 @@ func (p *Postgres) Post(ctx context.Context, headers, body, msgid, subject, from
 		nums[u.name] = u.num
 	}
 	xref := xrefHost + " " + strings.Join(xrefParts, " ")
+	if servedHdr := article.WithXref(headers, xref); len(servedHdr) != len(headers) {
+		bytes += len(servedHdr) - len(headers)
+	}
 
 	var artID int64
 	err = tx.QueryRow(ctx, `
-		INSERT INTO articles (message_id, subject, from_hdr, date_hdr, references_hdr, bytes, lines, headers, body, xref, is_binary)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
-		msgid, subject, from, date, refs, bytes, lines, headers, body, xref, isBinary).Scan(&artID)
+		INSERT INTO articles (message_id, subject, from_hdr, date_hdr, references_hdr, bytes, lines, headers, body, body_text, xref, is_binary, object_key, path_hdr)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+		msgid, pgText(subject), pgText(from), pgText(date), pgText(refs), bytes, lines, hdrBytes, bodyBytes, bodyText, xref, isBinary, objKey, pathHdr).Scan(&artID)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrDuplicate
 		}
+		cleanupObj()
 		return nil, err
 	}
 	for _, u := range used {
 		if _, err := tx.Exec(ctx, `INSERT INTO overview (group_id, article_num, article_id) VALUES ($1,$2,$3)`, u.id, u.num, artID); err != nil {
+			cleanupObj()
 			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
+		cleanupObj()
 		return nil, err
 	}
 	return &PostResult{MessageID: msgid, Xref: xref, Numbers: nums}, nil
@@ -718,32 +857,48 @@ func isUniqueViolation(err error) bool {
 
 func (p *Postgres) Next(ctx context.Context, group string, cur int64) (*StoredArticle, error) {
 	a := &StoredArticle{}
+	var hdr, body []byte
+	var objKey string
 	err := p.pool.QueryRow(ctx, `
-		SELECT o.article_num, a.message_id, a.headers, a.body, a.bytes, a.lines, a.stored_at, a.xref,
+		SELECT o.article_num, a.message_id, a.headers, a.body, a.object_key, a.bytes, a.lines, a.stored_at, a.xref,
 		       a.subject, a.from_hdr, a.date_hdr, a.references_hdr
 		FROM overview o JOIN newsgroups g ON g.id=o.group_id JOIN articles a ON a.id=o.article_id
 		WHERE g.name=$1 AND o.article_num > $2
 		ORDER BY o.article_num LIMIT 1`, group, cur).
-		Scan(&a.Num, &a.MessageID, &a.Headers, &a.Body, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
+		Scan(&a.Num, &a.MessageID, &hdr, &body, &objKey, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
 			&a.Subject, &a.From, &a.Date, &a.Refs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return a, err
+	if err != nil {
+		return nil, err
+	}
+	if err := p.hydrateArticle(ctx, a, hdr, body, objKey); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
 
 func (p *Postgres) Prev(ctx context.Context, group string, cur int64) (*StoredArticle, error) {
 	a := &StoredArticle{}
+	var hdr, body []byte
+	var objKey string
 	err := p.pool.QueryRow(ctx, `
-		SELECT o.article_num, a.message_id, a.headers, a.body, a.bytes, a.lines, a.stored_at, a.xref,
+		SELECT o.article_num, a.message_id, a.headers, a.body, a.object_key, a.bytes, a.lines, a.stored_at, a.xref,
 		       a.subject, a.from_hdr, a.date_hdr, a.references_hdr
 		FROM overview o JOIN newsgroups g ON g.id=o.group_id JOIN articles a ON a.id=o.article_id
 		WHERE g.name=$1 AND o.article_num < $2
 		ORDER BY o.article_num DESC LIMIT 1`, group, cur).
-		Scan(&a.Num, &a.MessageID, &a.Headers, &a.Body, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
+		Scan(&a.Num, &a.MessageID, &hdr, &body, &objKey, &a.Bytes, &a.Lines, &a.StoredAt, &a.Xref,
 			&a.Subject, &a.From, &a.Date, &a.Refs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return a, err
+	if err != nil {
+		return nil, err
+	}
+	if err := p.hydrateArticle(ctx, a, hdr, body, objKey); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
