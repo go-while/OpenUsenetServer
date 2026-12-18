@@ -9,6 +9,15 @@
 > Plus a pending GO-2026-6859 Dockerfile Go-toolchain bump. The order table below is kept for the
 > record only. See [ISSUES.md](ISSUES.md) for current status.
 
+> **Update 2026-12-18 (re-baseline against upstream `main` `5e9666a`).** Upstream merged our PR #6
+> (bare-LF regression tests) and PR #7 (Go 1.27.5 toolchain), so the GO-2026-6859 item is done
+> upstream. Upstream also shipped v0.9.0 (object storage, reader/server split, config
+> backup/restore), now merged into `dev-gw`. A review of that new code found six confirmed
+> data-integrity defects, **O-28..O-33** (ISSUES.md), all pre-existing in upstream's code; the four
+> "fix now" ones (O-28..O-31) are being drafted for an upstream report. No fork fix branches exist
+> for them yet. Of the earlier queue, only `fix/example-pathhost` (O-08) and
+> `fix/peer-password-random` (O-25) remain. The order table below stays historical.
+
 Every fix is its own branch on [go-while/OpenUsenetServer](https://github.com/go-while/OpenUsenetServer),
 based on upstream `main` at `abe8543` (except `fix/over-msgid-bytes-on-kab`, which sits on
 `fix/keep-article-bytes` on purpose, see below), with its own tests. This file is the planned order for

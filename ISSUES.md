@@ -31,6 +31,19 @@ fork fix branches for the fixed findings have been pruned; `fix/example-pathhost
 `fix/peer-password-random` (O-25) remain. Separately, the release Docker image still builds on Go
 1.25 (GO-2026-6859); a toolchain bump is filed upstream as PR #7.
 
+**Re-baseline 2026-12-18 against upstream `main` at `5e9666a`.** Upstream merged our PR #6
+(bare-LF regression tests) and PR #7 (Dockerfile + `go.mod` toolchain bump to Go 1.27.5), so the
+GO-2026-6859 toolchain item is now fixed upstream. Upstream also shipped its v0.9.0 feature work
+(commits `9cda56b`..`6f0d0d7`, merged as upstream PR #10): an S3 object-storage backend
+(`internal/objstore`, `internal/store/postgres_object.go`), a split-out reader service
+(`internal/reader`), and config backup/restore (`internal/configbackup`,
+`internal/store/config_restore.go`). This is merged into `dev-gw`. A code review of that new
+code (confirmed by reading the code) found six data-integrity
+defects, all pre-existing in upstream's code: **O-28**..**O-33** below. The four "fix now" ones
+(O-28..O-31) are being drafted for an upstream report. Of the pre-v0.9.0 findings, only **O-08**
+and **O-25** remain live (their fork fix branches are unchanged). Line numbers for O-28..O-33
+refer to `main` at `5e9666a`.
+
 ## Test runs so far
 
 | Run | Tool | Result |
@@ -91,6 +104,12 @@ answers reader commands with 480).
 | [O-25](#o-25-the-suggested-peer-password-can-be-computed-by-anyone) | Low | The admin portal suggests a peer password derived from the two path hostnames, which anyone can compute | open (decision); upstream `FillPasswords` still auto-fills the computable PairPassword; raised upstream as issue #8; fork `fix/peer-password-random` |
 | [O-26](#o-26-a-new-archive-job-is-encoded-while-it-is-being-updated) | Low | A new archive import or export job is returned and encoded as JSON while its goroutine updates it: a data race (`go test -race`) | fixed upstream (PR #5) |
 | [O-27](#o-27-a-malformed-article-argument-gets-412-not-501) | Low | ARTICLE, HEAD, BODY, STAT, OVER and HDR check the selected group before the argument, so a malformed argument without a group gets 412 instead of 501 | fixed upstream (PR #5) |
+| [O-28](#o-28-a-lost-commit-ack-deletes-the-object-and-loses-the-article) | Medium | With object storage on, `cleanupObj` deletes the uploaded object on any commit error, including a lost ack after a successful commit: the row survives with empty payloads, the object is gone | open (v0.9.0); upstream |
+| [O-29](#o-29-concurrent-duplicates-overwrite-the-stored-object) | Low | Two concurrent same-Message-ID deliveries PUT the same deterministic object key before the history insert arbitrates, so the stored object bytes and the DB metadata (`path_hdr`) can come from different deliveries | open (v0.9.0); upstream |
+| [O-30](#o-30-restoring-a-config-backup-wipes-the-feed-queue) | Medium | `RestoreConfig` does `DELETE FROM peers`; `feed_queue.peer_id` is `ON DELETE CASCADE`, so an ordinary config restore silently deletes all pending outbound deliveries (memory backend sets `feedQ = nil`) | open (v0.9.0); upstream |
+| [O-31](#o-31-disabling-object-storage-strands-stored-articles) | Medium | Clearing endpoint/bucket (as the admin UI advises) detaches the object client while articles keep their `object_key`; every later read of those articles fails | open (v0.9.0); upstream |
+| [O-32](#o-32-retention-orphans-objects-when-a-delete-fails) | Low | Retention/purge delete the DB rows first, then best-effort delete objects; a failed S3 delete is logged and the key discarded, so the object is orphaned with no row to rediscover it | open (v0.9.0); upstream |
+| [O-33](#o-33-reader-read-state-is-carried-across-servers) | Low | Standalone reader read markers are keyed by group name only and are increase-only; switching upstream servers carries stale high markers over, so the new server's lower-numbered articles all show as read | open (v0.9.0); upstream |
 
 ## Details
 
@@ -394,6 +413,80 @@ up a message-id without the closing `>` (430) instead of answering 501. Found by
 whitespace probe (`wsprobe`, the control-byte separator cases); nntp-testkit v0.12.1's fake
 server answers 501 here. Fix: check the argument first (number, range or valid message-id), then
 the group. Verified (unit tests on `main`).
+
+### O-28 A lost commit ack deletes the object and loses the article
+
+With an object-storage backend configured, the posting path uploads the article body to S3
+before opening the transaction, then calls `cleanupObj()` on any transaction error. At
+`internal/store/postgres.go:838` the `tx.Commit(ctx)` error branch runs `cleanupObj()`, and the
+offload path in `internal/store/postgres_object.go:351-361` does the same. PostgreSQL may have
+committed the row (which carries `object_key` and empty `headers`/`body`) and only the
+acknowledgement be lost (a dropped connection). The code treats the error as "the write failed"
+and deletes the object; the committed row then points at an object that no longer exists, so the
+article can never be read again. Trigger: object storage on, a DB connection drop at commit time,
+during ordinary posting or an admin offload. Harm: permanent loss of the article's head and body.
+Confirmed by reading. Conditions: optional (documented) object storage. Verdict: fix now.
+Upstream (v0.9.0); not fixed on the fork.
+
+### O-29 Concurrent duplicates overwrite the stored object
+
+`internal/store/postgres.go:736` uploads the article with
+`objstore.KeyForMessageID(blobPrefix, msgid, time.Now().UTC())`, a key derived only from the
+Message-ID and the current UTC month (`internal/objstore/s3.go:126-137`). Two peers delivering the
+same Message-ID concurrently compute the same key and both `Put` before the
+`INSERT INTO history ... ON CONFLICT DO NOTHING` at line 767 decides a winner. The loser's `Put`
+has already overwritten the winner's object, but the winner's row (including `path_hdr`) is what
+the DB keeps, so the stored bytes and the DB metadata can come from different deliveries. The
+"do not delete the winner's object" comment does not cover the overwrite. Trigger: object storage
+on, concurrent inbound peers, same UTC month. Harm: stored object and metadata disagree (for the
+same Message-ID the bodies match; the divergence is in Path/trace headers). Confirmed by reading.
+Verdict: fix soon (Low). Upstream (v0.9.0).
+
+### O-30 Restoring a config backup wipes the feed queue
+
+`internal/configbackup/backup.go:98-109` always includes `peers.json` in an export.
+`internal/store/config_restore.go:159-165` restores peers with `DELETE FROM peers` followed by
+re-insert, and `feed_queue.peer_id` is declared `REFERENCES peers(id) ON DELETE CASCADE`
+(`internal/store/postgres_ops.go:16`). So restoring any exported backup deletes every pending
+outbound delivery, including entries for peers whose config did not change; the re-inserted peers
+get new ids and the queue is not rebuilt. The memory backend does the same with `m.feedQ = nil`
+(`config_restore.go:279`). This contradicts the admin UI's claim that restore leaves everything
+outside the listed sections in place. Trigger: an admin restoring an ordinary backup while
+deliveries are queued (no failure, no object storage needed). Harm: silent loss of the whole
+outbound backlog. Confirmed by reading. Verdict: fix now. Upstream (v0.9.0).
+
+### O-31 Disabling object storage strands stored articles
+
+The admin UI (`internal/admin/index.html:515`) tells the operator to "clear Endpoint and Bucket to
+fall back to PostgreSQL-only storage". Doing so makes `storage_admin.go:173-175` call
+`SetObjectStore` with no `Blobs`, and `internal/store/postgres_object.go:225-228` then returns an
+error for every article whose row still has a non-empty `object_key` (its payload lives only in the
+former bucket). Switching to a different empty bucket is the same, because rows carry only the key,
+not the backend. Trigger: an admin following the documented UI instruction after using object
+storage. Harm: all object-backed articles become unreadable until the original backend is
+restored. Confirmed by reading. Verdict: fix now. Upstream (v0.9.0).
+
+### O-32 Retention orphans objects when a delete fails
+
+`internal/store/postgres_retention.go:293-316` deletes article rows (`RETURNING object_key`) and
+then calls `deleteObjectsBestEffort(ctx, objKeys)`; that helper
+(`internal/store/postgres_object.go:254-261`) logs a failed `Delete` and returns, discarding the
+keys. Because the rows are already gone, a later retention run cannot rediscover the objects. The
+cancellation, group-deletion and purge paths use the same helper after committing. Trigger: object
+storage on, S3 briefly unavailable during a retention/purge run. Harm: expired/cancelled objects
+remain in storage forever, consuming space and cost. Confirmed by reading. Verdict: fix soon
+(Low). Upstream (v0.9.0).
+
+### O-33 Reader read-state is carried across servers
+
+Standalone reader read markers are keyed by group name only
+(`internal/reader/state.go:153-164`) and `SetReadState` only ever increases a marker
+(`state.go:161`). `SetServer` (`state.go:99-100`) stores the new server and invalidates the NNTP
+cache (`internal/reader/service.go:405`) but leaves the persisted read markers intact. After
+switching to a server where the same group has lower article numbers, the stale high marker makes
+every article on the new server show as read, and reading cannot lower the marker. Trigger: a
+standalone reader user switching upstream providers. Harm: wrong persistent read state, missed
+unread articles. Confirmed by reading. Verdict: fix soon (Low). Upstream (v0.9.0).
 
 ## Checked, not a bug
 
